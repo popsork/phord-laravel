@@ -1,0 +1,24 @@
+{
+    "name": "phord/laravel",
+    "description": "Phord for Laravel — service provider, Octane integration, cache facade (cache/queue drivers build on phord/core).",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "phord/core": "self.version",
+        "laravel/framework": "^11.0 || ^12.0 || ^13.0",
+        "laravel/octane": "^2.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Phord\\Laravel\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Phord\\Laravel\\PhordServiceProvider"
+            ]
+        }
+    }
+}

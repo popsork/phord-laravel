@@ -1,0 +1,196 @@
+<?php
+
+namespace Phord\Laravel\Queue;
+
+use Illuminate\Contracts\Queue\Queue as QueueContract;
+use Illuminate\Queue\Queue;
+use Phord\Queue\Client;
+
+/**
+ * The `phord` queue connection. push()/pushRaw() build Laravel's standard job
+ * payload and send it to the BEAM via the back-channel (queue.push) — the job
+ * goes into Phord's store, NOT Laravel's `jobs` table.
+ *
+ * pop() returns null: Elixir owns the execution loop (it pushes jobs to the
+ * dedicated queue-worker), so Laravel's `queue:work` is never run.
+ */
+class PhordQueue extends Queue implements QueueContract
+{
+    // Caps on a projected filter-map (docs/design-records/job-filters.md §8.2): safety guards
+    // that keep phordFilters() a small index of domain identifiers, not an
+    // accidental payload-sized projection that would bloat the GIN index. Fixed
+    // constants, not a user knob.
+    private const FILTERS_MAX_KEYS = 32;
+    private const FILTERS_MAX_VALUE_BYTES = 256;
+
+    public function __construct(private Client $client, private string $default = 'default') {}
+
+    public function size($queue = null)
+    {
+        // Real ready-job count from the BEAM store (queue.depth back-channel).
+        return $this->client->size($this->getQueue($queue));
+    }
+
+    public function pendingSize($queue = null)
+    {
+        return 0;
+    }
+
+    public function delayedSize($queue = null)
+    {
+        return 0;
+    }
+
+    public function reservedSize($queue = null)
+    {
+        return 0;
+    }
+
+    public function creationTimeOfOldestPendingJob($queue = null)
+    {
+        return null;
+    }
+
+    public function push($job, $data = '', $queue = null)
+    {
+        // Filters are read off the job OBJECT here (they're not in the payload),
+        // and threaded through pushRaw's options to the BEAM alongside it.
+        return $this->pushRaw(
+            $this->createPayload($job, $this->getQueue($queue), $data),
+            $queue,
+            ['phord_filters' => $this->phordFiltersFor($job)]
+        );
+    }
+
+    public function pushRaw($payload, $queue = null, array $options = [])
+    {
+        $retry = $this->retryConfigFromPayload($payload);
+
+        return $this->client->push(
+            $payload,
+            $this->getQueue($queue),
+            (int) ($options['delay'] ?? 0),
+            $retry['max_attempts'],
+            $retry,
+            $options['phord_filters'] ?? null,
+            $this->jobClassFromPayload($payload)
+        );
+    }
+
+    public function later($delay, $job, $data = '', $queue = null)
+    {
+        // Real delay now: seconds until the job becomes runnable (available_at).
+        return $this->pushRaw(
+            $this->createPayload($job, $this->getQueue($queue), $data),
+            $queue,
+            [
+                'delay' => $this->secondsUntil($delay),
+                'phord_filters' => $this->phordFiltersFor($job),
+            ]
+        );
+    }
+
+    public function pop($queue = null)
+    {
+        return null;
+    }
+
+    protected function getQueue($queue)
+    {
+        return $queue ?: $this->default;
+    }
+
+    /**
+     * The job's class name, read PHP-side from the Laravel payload envelope it
+     * owns (`displayName`, falling back to `data.commandName` — mirrors the
+     * Elixir class_of/1 precedence). Threaded to the BEAM as an indexed scalar
+     * so findability can GROUP BY / facet on job class WITHOUT the BEAM parsing
+     * the opaque payload (docs/design-records/job-findability-query.md §0) — exactly how
+     * retryConfigFromPayload reads $tries etc. from the same envelope. null when
+     * the envelope isn't the expected shape (e.g. a non-Laravel raw push).
+     */
+    protected function jobClassFromPayload($payload): ?string
+    {
+        if (! is_string($payload)) {
+            return null;
+        }
+
+        $p = json_decode($payload, true);
+        if (! is_array($p)) {
+            return null;
+        }
+
+        $name = $p['displayName'] ?? ($p['data']['commandName'] ?? null);
+
+        return is_string($name) && $name !== '' ? $name : null;
+    }
+
+    /**
+     * Project a job's opt-in scalar filter-map for indexed findability
+     * (docs/design-records/job-filters.md). PHP owns the payload, so PHP — not the BEAM — decides
+     * what in it is filterable and hands the BEAM a flat scalar map alongside the
+     * opaque payload (never inside it).
+     *
+     * Rules: opt-in via phordFilters() (absent ⇒ null, no regression); flat,
+     * scalar-only (arrays/objects/null skipped — an index of identifiers, not a
+     * payload copy); values STRINGIFIED so the stored jsonb is uniformly
+     * {string:string} and value-equality agrees whether queried as `@>`
+     * (GIN-indexed) or `->>`; capped (keys/value-bytes) to protect the index.
+     * Derived from the job OBJECT, so a raw pushRaw() with no job contributes none.
+     *
+     * @return array<string,string>|null
+     */
+    protected function phordFiltersFor($job): ?array
+    {
+        if (! is_object($job) || ! method_exists($job, 'phordFilters')) {
+            return null;
+        }
+
+        $raw = $job->phordFilters();
+        if (! is_array($raw)) {
+            return null;
+        }
+
+        $filters = [];
+
+        foreach ($raw as $key => $value) {
+            if (count($filters) >= self::FILTERS_MAX_KEYS) {
+                break;
+            }
+
+            if (! is_scalar($value)) {
+                continue; // skip arrays/objects/null — not a payload copy
+            }
+
+            $string = is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
+            // mb_strcut caps by BYTES without splitting a multibyte char (keeps
+            // the value valid UTF-8 for json_encode).
+            $filters[(string) $key] = mb_strcut($string, 0, self::FILTERS_MAX_VALUE_BYTES);
+        }
+
+        return $filters === [] ? null : $filters;
+    }
+
+    /**
+     * Extract the retry config Laravel already serialized into the payload
+     * (maxTries/backoff/maxExceptions/retryUntil — see Queue::createObjectPayload)
+     * and hand it to Elixir as explicit numbers. The payload stays opaque to the
+     * BEAM; we only read our own just-built envelope here.
+     *
+     * `max_attempts`: null when the job set no tries (Phord applies its default);
+     * 0 is preserved and means UNLIMITED, exactly as Laravel (`maxTries === 0`).
+     *
+     * @return array{max_attempts: int|null, backoff: string|null, max_exceptions: int|null, retry_until: int|null}
+     */
+    protected function retryConfigFromPayload($payload): array
+    {
+        $p = is_string($payload) ? (json_decode($payload, true) ?: []) : [];
+
+        return [
+            'max_attempts' => isset($p['maxTries']) && $p['maxTries'] !== null ? (int) $p['maxTries'] : null,
+            'backoff' => isset($p['backoff']) && $p['backoff'] !== null ? (string) $p['backoff'] : null,
+            'max_exceptions' => isset($p['maxExceptions']) && $p['maxExceptions'] !== null ? (int) $p['maxExceptions'] : null,
+            'retry_until' => isset($p['retryUntil']) && $p['retryUntil'] !== null ? (int) $p['retryUntil'] : null,
+        ];
+    }
+}
