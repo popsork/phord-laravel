@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\Facade;
  * back-channel). PHP addresses everything by NAME and never sees a BEAM pid.
  *
  * @method static bool                            start(string $class, array $args, string $name)
+ * @method static bool                            startPool(string $class, array $args, string $name, int $size)
  * @method static bool                            stop(string $name)
  * @method static array                           status(string $name)
  * @method static array                           list()
