@@ -44,6 +44,17 @@ class Runtime
 
             $process = self::resolve($app, $boot['class']);
             $process->installSignalHandler();
+            // Route inbound calls through the container so handler arguments are
+            // dependency-injected; the process itself is $this. Positional args are
+            // mapped onto parameter names first (Container::call binds primitives by
+            // NAME, not position), so `->call('ping', $label)` binds $label and the
+            // remaining typed params are injected. Convention: handler arguments
+            // first, injected dependencies after (as with a queued job's handle()).
+            $process->bindControlChannel(
+                $connection,
+                fn (string $method, array $args): mixed =>
+                    $app->call([$process, $method], self::bindArgs($process, $method, $args))
+            );
         } catch (Throwable $e) {
             fwrite(STDERR, 'Phord process boot failed: ' . $e->getMessage() . "\n");
             $connection->sendBootError($e->getMessage());
@@ -54,6 +65,37 @@ class Runtime
         fwrite(STDERR, "Phord process booted: {$boot['class']}\n");
 
         $process->handle(...$boot['args']);
+    }
+
+    /**
+     * Map inbound call args onto the handler's parameter names so Laravel's
+     * Container::call (which binds primitives by NAME) can pass them: a
+     * positional arg binds to the next declared parameter, a string-keyed (named)
+     * arg keeps its name. Parameters left unfilled are container-injected. The
+     * handler is already validated as callable by PhordProcess before this runs.
+     *
+     * @param  array<int|string, mixed>  $args
+     * @return array<string|int, mixed>
+     */
+    protected static function bindArgs(PhordProcess $process, string $method, array $args): array
+    {
+        $params = (new \ReflectionMethod($process, $method))->getParameters();
+        $bound = [];
+        $position = 0;
+
+        foreach ($args as $key => $value) {
+            if (is_string($key)) {
+                $bound[$key] = $value; // named arg — bind by its name
+            } elseif (isset($params[$position])) {
+                $bound[$params[$position]->getName()] = $value; // positional → name
+                $position++;
+            } else {
+                $bound[] = $value; // overflow (e.g. variadic) — leave positional
+                $position++;
+            }
+        }
+
+        return $bound;
     }
 
     /** Resolve a PhordProcess subclass from the container (DI applied). */
