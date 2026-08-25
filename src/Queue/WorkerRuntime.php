@@ -3,6 +3,11 @@
 namespace Phord\Laravel\Queue;
 
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Queue\Events\JobAttempted;
+use Illuminate\Queue\Events\JobExceptionOccurred;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Queue\Events\JobProcessing;
 use Phord\Queue\WorkerConnection;
 use Throwable;
 
@@ -14,6 +19,13 @@ use Throwable;
  *
  * State isolation between jobs (Octane-style flush) is OUT of scope for this
  * spike: boot once, run jobs sequentially.
+ *
+ * It DOES dispatch Laravel's queue lifecycle events around each job
+ * (JobProcessing / JobProcessed / JobExceptionOccurred / JobAttempted), because
+ * replacing Illuminate\Queue\Worker also replaces the only thing that emits
+ * them — and a wide slice of the ecosystem (Horizon, Telescope, metrics and
+ * OTel exporters that flush per job) is wired to those events, not to the queue
+ * driver. See docs/design-records/queue-retry-semantics.md §10.
  */
 class WorkerRuntime
 {
@@ -63,9 +75,18 @@ class WorkerRuntime
      */
     private static function execute($app, array $job): array
     {
+        $phordJob = new PhordJob($app, 'phord', $job['queue'], $job['job_id'], $job['payload'], $job['attempts'] ?? 1);
+        $exceptionOccurred = false;
+
         try {
-            $phordJob = new PhordJob($app, 'phord', $job['queue'], $job['job_id'], $job['payload'], $job['attempts'] ?? 1);
+            self::dispatch($app, new JobProcessing('phord', $phordJob));
+
             $phordJob->fire();
+
+            // Fires for every non-throwing outcome, including manual fail() and
+            // release() — matching Worker::process, where neither throws and so
+            // both still reach raiseAfterJobEvent().
+            self::dispatch($app, new JobProcessed('phord', $phordJob));
 
             if ($phordJob->hasFailed()) {
                 return ['failed', $phordJob->failError(), null, $phordJob->failErrorClass()];
@@ -77,7 +98,37 @@ class WorkerRuntime
 
             return ['success', null, null, null];
         } catch (Throwable $e) {
+            $exceptionOccurred = true;
+
+            self::dispatch($app, new JobExceptionOccurred('phord', $phordJob, $e));
+
             return ['exception', $e->getMessage(), null, $e::class];
+        } finally {
+            self::dispatch($app, new JobAttempted('phord', $phordJob, $exceptionOccurred));
+        }
+    }
+
+    /**
+     * Dispatch one queue lifecycle event, swallowing anything a listener throws.
+     *
+     * DELIBERATE DIVERGENCE from Illuminate\Queue\Worker, which lets a listener's
+     * exception escape into its own catch and be handled as if the *job* had
+     * failed. Here Elixir acks or retries purely on the outcome this method's
+     * caller returns, so a throwing listener would not merely be logged — it
+     * would turn a completed job into `exception` and have it run a second time.
+     * Losing a listener's side effect is the cheaper failure; duplicate execution
+     * of an already-committed job is not.
+     *
+     * JobFailed is absent on purpose: Illuminate\Queue\Jobs\Job::fail() dispatches
+     * it itself (in a finally), so the manual-fail path already fires it and
+     * doing so here would double it.
+     */
+    private static function dispatch($app, object $event): void
+    {
+        try {
+            $app->make(Dispatcher::class)->dispatch($event);
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Phord queue worker: a listener for ' . $event::class . ' threw: ' . $e->getMessage() . "\n");
         }
     }
 }
